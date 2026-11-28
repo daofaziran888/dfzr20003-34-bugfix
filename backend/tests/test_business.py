@@ -283,3 +283,280 @@ class TestExhibitionRelationsChain:
         assert exh.get("展品ID列表") == [1, 2]
         assert exh.get("传承人ID列表") == [1, 3]
         assert len(exh.get("展品名称", [])) == 2
+
+# ── 认证追溯：作品与证书、同名作品隔离、去重与回执 ─────────────────
+
+import threading
+import time
+
+import app.services.pipeline as pipeline_module
+
+
+def _reset_store() -> None:
+    """每个场景前恢复干净的种子数据与引用关系，避免用例互相污染。"""
+    from app.seed import SEED_ROWS
+
+    from app.store import store
+
+    with store.lock:
+        store._tables = {
+            name: [dict(row) for row in rows] for name, rows in SEED_ROWS.items()
+        }
+        store._receipts = {}
+        store._receipt_seq = 0
+    pipeline.bootstrap_cross_references()
+
+
+def _add_work(work_id: int, name: str, skill_card_id: int, artisan_id: int) -> None:
+    from app.store import store
+
+    with store.lock:
+        store.rows("creation_work").append({
+            "id": work_id, "status": "已确认", "pending": False, "abnormal": False,
+            "作品名称": name, "所用技艺": "雕刻", "创作周期": "一年",
+            "尺寸规格": "30cm", "登记编号": f"CREA-{work_id:04d}",
+            "技艺ID": skill_card_id, "技艺名称": store.find("skill_card", skill_card_id)["技艺名称"],
+            "创作者ID": artisan_id, "创作者姓名": store.find("artisan", artisan_id)["姓名"],
+        })
+
+
+def _add_auth(auth_id: int, work_id: int, cert_no: str) -> None:
+    from app.store import store
+
+    with store.lock:
+        store.rows("authentication").append({
+            "id": auth_id, "status": "已确认", "pending": False, "abnormal": False,
+            "认证类型": "作品认证", "评审专家": "专家组", "认证日期": "2026-09-01",
+            "有效期限": "2027-09-01", "登记编号": cert_no,
+            "作品ID": work_id, "作品名称": store.find("creation_work", work_id)["作品名称"],
+        })
+
+
+def _node_types(chain: dict) -> list[str]:
+    return [n["type"] for n in chain["nodes"]]
+
+
+class TestHeritageChainIncludesWorksAndCertificates:
+    """测试17: 已有作品认证关系时，追溯链必须带到作品与证书。"""
+
+    def setup_method(self):
+        _reset_store()
+
+    def test_chain_by_skill_contains_work_and_certificate(self):
+        result = pipeline.heritage_chain(skill_card_id=1)
+        chain = result["chain"]
+        types = _node_types(chain)
+        assert "creation_work" in types
+        assert "authentication" in types
+
+        cert = chain["certificate_index"][0]
+        assert cert["certificate_id"] == "AUTH-0001"
+        assert cert["authentication_id"] == 1
+        assert cert["work_id"] == 1
+
+    def test_chain_by_artisan_contains_work_and_certificate(self):
+        chain = pipeline.heritage_chain(artisan_id=1)["chain"]
+        types = _node_types(chain)
+        assert "creation_work" in types
+        assert "authentication" in types
+        assert chain["certificate_index"][0]["work_id"] == 1
+
+    def test_receipt_exposes_work_and_certificate_numbers(self):
+        issued = pipeline.issue_heritage_receipt(skill_card_id=1, process_step="雕刻面层")
+        assert issued["ok"] is True
+        receipt = issued["receipt"]
+        certs = receipt["certificates"]
+        assert len(certs) == 1
+        assert certs[0]["certificate_no"] == "AUTH-0001"
+        assert certs[0]["work_id"] == 1
+        assert receipt["process_step"] == "雕刻面层"
+
+        looked_up = pipeline.get_heritage_receipt(receipt["receipt_id"])
+        assert looked_up["receipt"]["certificates"][0]["work_id"] == 1
+
+
+class TestSameNameWorksDoNotCrossLink:
+    """测试18: 两件同名作品各自绑定的证书不能串到对方链上。"""
+
+    def setup_method(self):
+        _reset_store()
+
+    def test_same_name_works_keep_their_own_certificates(self):
+        # 1 号技艺、1 号传承人通向 1 号雕刻；另建一件同名 2 号雕刻，归属 2 号技艺/传承人。
+        _add_work(10, "同名雕刻", 1, 1)
+        _add_auth(10, 10, "AUTH-0010")
+        _add_work(20, "同名雕刻", 2, 2)
+        _add_auth(20, 20, "AUTH-0020")
+
+        chain1 = pipeline.heritage_chain(skill_card_id=1, artisan_id=1)["chain"]
+        work_ids_1 = {n["id"] for n in chain1["nodes"] if n["type"] == "creation_work"}
+        cert_works_1 = {c["work_id"] for c in chain1["certificate_index"]}
+        # 链 1 只应包含属于 1 号技艺/1 号传承人的作品（1 和 10）。
+        assert work_ids_1 == {1, 10}
+        assert cert_works_1 == {1, 10}
+        assert 20 not in cert_works_1
+
+        chain2 = pipeline.heritage_chain(skill_card_id=2, artisan_id=2)["chain"]
+        work_ids_2 = {n["id"] for n in chain2["nodes"] if n["type"] == "creation_work"}
+        cert_works_2 = {c["work_id"] for c in chain2["certificate_index"]}
+        assert work_ids_2 == {2, 20}
+        assert cert_works_2 == {2, 20}
+        assert 10 not in cert_works_2
+
+    def test_certificate_links_by_reference_not_by_name(self):
+        # 两件同名作品，只有 1 号作品有证书；2 号作品不得因同名而继承该证书。
+        _add_work(10, "同名雕刻", 1, 1)
+        _add_work(20, "同名雕刻", 1, 1)  # 同一技艺和传承人下另有一件同名作品
+        _add_auth(10, 10, "AUTH-0010")
+
+        chain = pipeline.heritage_chain(skill_card_id=1)["chain"]
+        cert = next(c for c in chain["certificate_index"] if c["authentication_id"] == 10)
+        assert cert["work_id"] == 10  # 指向实际绑定的 1 号作品主键，而不是同名的 2 号
+        assert cert["work_name"] == "同名雕刻"
+
+        # 只有 1 号证书，不能凭空给同名作品生成第二份证书节点。
+        auth_nodes = [n for n in chain["nodes"] if n["type"] == "authentication"]
+        assert {n["id"] for n in auth_nodes} == {1, 10}
+
+
+class TestCertificateDeduplicationWithSeparatePaths:
+    """测试19: 同时按技艺和传承人追溯时，证书节点只出现一次，路径可分别核对。"""
+
+    def setup_method(self):
+        _reset_store()
+
+    def test_shared_certificate_node_appears_once(self):
+        # 1 号技艺 + 1 号传承人同时命中同一件作品和同一份证书。
+        chain = pipeline.heritage_chain(skill_card_id=1, artisan_id=1)["chain"]
+        auth_nodes = [n for n in chain["nodes"] if n["type"] == "authentication"]
+        ids = [n["id"] for n in auth_nodes]
+        assert ids.count(1) == 1, f"证书节点应只出现一次，实际 {ids}"
+
+        cert = next(c for c in chain["certificate_index"] if c["authentication_id"] == 1)
+        origins = {p["origin"] for p in cert["paths"]}
+        assert origins == {"skill_card_1", "artisan_1"}
+        skill_path = next(p["path"] for p in cert["paths"] if p["origin"] == "skill_card_1")
+        artisan_path = next(p["path"] for p in cert["paths"] if p["origin"] == "artisan_1")
+        assert skill_path == ["skill_card_1", "creation_work_1", "authentication_1"]
+        assert artisan_path == ["artisan_1", "creation_work_1", "authentication_1"]
+
+    def test_each_origin_path_is_verifiable(self):
+        chain = pipeline.heritage_chain(skill_card_id=1, artisan_id=1)["chain"]
+        skill_paths = chain["origin_paths"]["skill_card_1"]
+        artisan_paths = chain["origin_paths"]["artisan_1"]
+        assert ["skill_card_1", "creation_work_1", "authentication_1"] in skill_paths
+        assert ["artisan_1", "creation_work_1", "authentication_1"] in artisan_paths
+
+
+class TestReceiptFrozenAgainstRebinding:
+    """测试20: 已提交佐证的旧回执，在后续合法改绑后不指向另一件作品。"""
+
+    def setup_method(self):
+        _reset_store()
+
+    def test_rebinding_does_not_rewrite_issued_receipt(self):
+        # 认证 2 一开始绑定作品 1；签发回执后再合法改绑到另一件同名作品 2。
+        pipeline.set_authentication_work(authentication_id=2, creation_work_id=1)
+        issued = pipeline.issue_heritage_receipt(
+            skill_card_id=1, process_step="阴刻工序", operator="保护专员甲")
+        receipt_id = issued["receipt"]["receipt_id"]
+        frozen_work = next(c for c in issued["receipt"]["certificates"]
+                           if c["authentication_id"] == 2)["work_id"]
+        assert frozen_work == 1
+
+        # 认证员把同一份证书重新关联到 2 号作品（同名实物）。
+        rebind = pipeline.set_authentication_work(authentication_id=2, creation_work_id=2)
+        assert rebind["ok"] is True
+
+        looked_up = pipeline.get_heritage_receipt(receipt_id)["receipt"]
+        after = next(c for c in looked_up["certificates"] if c["authentication_id"] == 2)
+        assert after["work_id"] == 1, "旧回执不得因改绑改指向 2 号作品"
+
+        verified = pipeline.verify_heritage_receipt(receipt_id)
+        check = next(c for c in verified["certificates"] if c["authentication_id"] == 2)
+        assert check["work_id"] == 1          # 回执仍指向签发时作品
+        assert check["current_work_id"] == 2  # 当前证书已改绑
+        assert check["still_bound"] is False  # 明确提示改绑，便于对照
+
+    def test_receipt_reflects_new_chain_only_when_explicitly_issued(self):
+        issued_old = pipeline.issue_heritage_receipt(skill_card_id=1)["receipt"]
+        # 认证 1 合法改绑到同一技艺下的另一件作品 10：两张回执各自的冻结对象应不同。
+        _add_work(10, "同名雕刻", 1, 1)
+        pipeline.set_authentication_work(authentication_id=1, creation_work_id=10)
+        issued_new = pipeline.issue_heritage_receipt(skill_card_id=1, process_step="复核")["receipt"]
+
+        old_cert = next(c for c in issued_old["certificates"] if c["authentication_id"] == 1)
+        new_cert = next(c for c in issued_new["certificates"] if c["authentication_id"] == 1)
+        assert old_cert["work_id"] == 1
+        assert new_cert["work_id"] == 10
+        assert old_cert["certificate_no"] == new_cert["certificate_no"] == "AUTH-0001"
+
+
+class TestConcurrentRebindAndTrace:
+    """测试21: 认证改绑与追溯读取交错时，读取拿到的是完整快照，不会串到同名作品。"""
+
+    def setup_method(self):
+        _reset_store()
+
+    def test_concurrent_trace_never_observes_torn_state(self):
+        _add_work(10, "同名雕刻", 1, 1)
+        _add_auth(10, 10, "AUTH-0010")
+        _add_work(20, "同名雕刻", 1, 1)
+        _add_auth(20, 20, "AUTH-0020")
+
+        errors: list[str] = []
+        stop = threading.Event()
+
+        def reader():
+            while not stop.is_set():
+                chain = pipeline.heritage_chain(skill_card_id=1, artisan_id=1)["chain"]
+                by_auth = {n["id"]: n for n in chain["nodes"] if n["type"] == "authentication"}
+                # 每份证书必须自洽：证书节点上的作品号必须能在本链作品中找到。
+                work_ids = {n["id"] for n in chain["nodes"] if n["type"] == "creation_work"}
+                for auth_id, node in by_auth.items():
+                    wid = node["data"].get("作品ID")
+                    if str(wid) not in {str(x) for x in work_ids}:
+                        errors.append(f"证书 {auth_id} 指向链外作品 {wid}")
+
+        def writer():
+            for i in range(400):
+                target = 10 if i % 2 == 0 else 20
+                pipeline.set_authentication_work(authentication_id=10, creation_work_id=target)
+
+        threads = [threading.Thread(target=reader) for _ in range(3)]
+        for t in threads:
+            t.start()
+        writer_thread = threading.Thread(target=writer)
+        writer_thread.start()
+        writer_thread.join()
+        stop.set()
+        for t in threads:
+            t.join()
+        assert not errors, errors[:5]
+
+
+class TestCombinedOriginReceipt:
+    """测试22: 联合追溯签发的回执同时冻结两条来源路径，且证书只列一次。"""
+
+    def setup_method(self):
+        _reset_store()
+
+    def test_combined_receipt_keeps_single_cert_with_two_paths(self):
+        issued = pipeline.issue_heritage_receipt(
+            skill_card_id=1, artisan_id=1, process_step="打磨")["receipt"]
+        certs = [c for c in issued["certificates"] if c["authentication_id"] == 1]
+        assert len(certs) == 1
+        origins = {p["origin"] for p in certs[0]["paths"]}
+        assert origins == {"skill_card_1", "artisan_1"}
+        assert issued["origins"] == ["skill_card_1", "artisan_1"]
+
+    def test_combined_receipt_isolated_from_other_same_name_work(self):
+        _add_work(20, "同名雕刻", 1, 1)
+        _add_auth(20, 20, "AUTH-0020")
+        receipt = pipeline.issue_heritage_receipt(skill_card_id=1, artisan_id=1)["receipt"]
+        by_auth = {c["authentication_id"]: c for c in receipt["certificates"]}
+        assert by_auth[20]["work_id"] == 20
+        # 大范围改绑 20 号证书后，旧回执仍指向 20 号作品本身。
+        pipeline.set_authentication_work(authentication_id=20, creation_work_id=1)
+        again = pipeline.get_heritage_receipt(receipt["receipt_id"])["receipt"]
+        assert {c["authentication_id"]: c["work_id"] for c in again["certificates"]}[20] == 20

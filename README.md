@@ -77,5 +77,20 @@ npm run dev
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
 
+## 技艺传承链与技艺证书追溯回执
+
+- `GET /api/cross/heritage-chain?skill_card_id=&artisan_id=`：从技艺和/或传承人追溯，
+  节点覆盖门类 → 技艺/传承人 → 学徒 → 作品 → 证书。作品与证书只按引用字段
+  （`技艺ID` / `创作者ID` / `作品ID`）连接，两件同名作品各自绑定的证书不会互相串链。
+  同一份证书被多个起点命中时只保留一个节点，`chain.certificate_index[].paths`
+  仍按起点分别给出完整路径。
+- `POST /api/cross/heritage-receipt?skill_card_id=&artisan_id=&process_step=`：
+  签发回执，冻结签发时每份证书的证书号、作品号及路径。之后对认证的合法改绑
+  不会改写已签发回执。
+- `GET /api/cross/heritage-receipt/{receipt_id}`：按回执号回查冻结的作品号与证书号。
+- `GET /api/cross/heritage-receipt/{receipt_id}/verify`：回查回执并对照证书当前绑定，
+  用于区分“回执所指编号”与“当前可用证书”。
+- 追溯读取与引用写入共用一把 store 锁，认证改绑与页面追溯交错时不会读到改到一半的数据。
+
 领域：应用开发
 子方向：web前端

@@ -59,3 +59,50 @@ export async function loadOverview(): Promise<OverviewResult> {
   if (!response.ok) throw new Error('运营概览读取失败')
   return await response.json()
 }
+
+export async function loadHeritageChain(
+  params: Record<string, string>,
+): Promise<any> {
+  const query = new URLSearchParams(params).toString()
+  const response = await request(`/api/cross/heritage-chain?${query}`)
+  if (!response.ok) throw new Error('传承链读取失败')
+  return await response.json()
+}
+
+export async function issueHeritageReceipt(
+  params: Record<string, string>,
+): Promise<any> {
+  const query = new URLSearchParams(params).toString()
+  const response = await request(`/api/cross/heritage-receipt?${query}`, { method: 'POST' })
+  const payload = await response.json().catch(() => ({}))
+  if (!response.ok) throw new Error(payload?.detail || '回执签发失败')
+  return payload
+}
+
+export async function loadHeritageReceipt(receiptId: string): Promise<any> {
+  const response = await request(`/api/cross/heritage-receipt/${encodeURIComponent(receiptId)}`)
+  if (!response.ok) throw new Error('回执回查失败')
+  return await response.json()
+}
+
+export async function verifyHeritageReceipt(receiptId: string): Promise<any> {
+  const response = await request(
+    `/api/cross/heritage-receipt/${encodeURIComponent(receiptId)}/verify`,
+  )
+  if (!response.ok) throw new Error('回执核对失败')
+  return await response.json()
+}
+
+export async function bindAuthenticationWork(
+  authenticationId: number,
+  creationWorkId: number,
+): Promise<ActionResult> {
+  const query = new URLSearchParams({
+    authentication_id: String(authenticationId),
+    creation_work_id: String(creationWorkId),
+  }).toString()
+  const response = await request(`/api/cross/authentication/work?${query}`, { method: 'POST' })
+  const payload = await response.json().catch(() => ({}))
+  if (!response.ok) throw new Error(payload?.detail || '认证作品关联失败')
+  return payload as ActionResult
+}

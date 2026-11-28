@@ -172,10 +172,47 @@ def set_emer_rescue_category(emer_rescue_id: int, craft_category_id: int) -> dic
 
 @router.get("/heritage-chain")
 def get_heritage_chain(skill_card_id: int | None = None, artisan_id: int | None = None) -> dict[str, Any]:
-    """技艺传承链追溯。"""
+    """技艺传承链追溯：含作品与证书节点，可按技艺、传承人或两者同时追溯。"""
     result = pipeline.heritage_chain(skill_card_id=skill_card_id, artisan_id=artisan_id)
     if not result.get("ok", True):
         raise HTTPException(status_code=400, detail=result.get("message", "查询失败"))
+    return result
+
+
+@router.post("/heritage-receipt")
+def issue_heritage_receipt(
+    skill_card_id: int | None = None,
+    artisan_id: int | None = None,
+    process_step: str = "",
+    operator: str = "",
+) -> dict[str, Any]:
+    """签发技艺证书追溯回执：冻结当前链上的作品号与证书号供权威佐证引用。"""
+    result = pipeline.issue_heritage_receipt(
+        skill_card_id=skill_card_id,
+        artisan_id=artisan_id,
+        process_step=process_step,
+        operator=operator,
+    )
+    if not result.get("ok", True):
+        raise HTTPException(status_code=400, detail=result.get("message", "回执签发失败"))
+    return result
+
+
+@router.get("/heritage-receipt/{receipt_id}")
+def get_heritage_receipt(receipt_id: str) -> dict[str, Any]:
+    """按回执号回查签发时冻结的作品号与证书号。"""
+    result = pipeline.get_heritage_receipt(receipt_id)
+    if not result.get("ok", True):
+        raise HTTPException(status_code=404, detail=result.get("message", "回执不存在"))
+    return result
+
+
+@router.get("/heritage-receipt/{receipt_id}/verify")
+def verify_heritage_receipt(receipt_id: str) -> dict[str, Any]:
+    """回查回执并对照证书当前的绑定情况（不改写回执）。"""
+    result = pipeline.verify_heritage_receipt(receipt_id)
+    if not result.get("ok", True):
+        raise HTTPException(status_code=404, detail=result.get("message", "回执不存在"))
     return result
 
 

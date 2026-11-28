@@ -12,7 +12,7 @@
         <button class="btn" data-testid="export" type="button" @click="exportRows">
           导出{{ meta.name }}清单
         </button>
-        <button v-if="showHeritageChainButton" class="btn accent" data-testid="heritage-chain" type="button" @click="loadHeritageChain">
+        <button v-if="showHeritageChainButton" class="btn accent" data-testid="heritage-chain" type="button" @click="loadHeritageChain()">
           传承链追溯
         </button>
       </div>
@@ -63,6 +63,24 @@
             >
               {{ action }}
             </button>
+            <button
+              v-if="showHeritageChainButton"
+              class="link"
+              type="button"
+              :data-testid="`trace-${row.id}`"
+              @click="loadHeritageChain(row)"
+            >
+              追溯
+            </button>
+            <button
+              v-if="meta.key === 'authentication'"
+              class="link"
+              type="button"
+              :data-testid="`bind-${row.id}`"
+              @click="openRelation(row)"
+            >
+              关联/改绑作品
+            </button>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -89,6 +107,28 @@
       </form>
     </div>
 
+    <div v-if="relationTarget" class="modal-backdrop" data-testid="relation-modal">
+      <form class="modal" @submit.prevent="submitRelation">
+        <h3>作品认证关联作品</h3>
+        <p class="page-desc">
+          认证「{{ relationTarget['认证类型'] }}」当前关联作品号
+          {{ relationTarget['作品ID'] ?? '—' }}（{{ relationTarget['作品名称'] || '—' }}）。
+          改绑只按作品号，不按作品名称，同名作品不会被串到对方链上。
+        </p>
+        <label class="create-field">
+          <span>目标作品号</span>
+          <input v-model="relationWorkId" data-testid="relation-work-id" placeholder="输入作品主键" required />
+        </label>
+        <p v-if="relationError" class="error-text">{{ relationError }}</p>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="relationTarget = null">取消</button>
+          <button class="btn primary" data-testid="submit-relation" type="submit" :disabled="relating">
+            {{ relating ? '提交中…' : '确认改绑' }}
+          </button>
+        </div>
+      </form>
+    </div>
+
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
       <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
@@ -99,21 +139,104 @@
     <aside v-if="showHeritagePanel" class="heritage-panel" data-testid="heritage-panel">
       <div class="panel-head">
         <h3>技艺传承链</h3>
-        <button class="link" type="button" @click="showHeritagePanel = false">收起</button>
+        <div class="panel-head-tools">
+          <label class="receipt-field">
+            <span>{{ meta.key === 'skill_card' ? '联合追溯传承人号' : '联合追溯技艺号' }}</span>
+            <input v-model="pairedOriginId" data-testid="paired-origin" placeholder="可选，同时追溯" />
+          </label>
+          <button class="btn" data-testid="trace-combined" type="button" @click="loadHeritageChain()">联合追溯</button>
+          <button class="link" type="button" @click="showHeritagePanel = false">收起</button>
+        </div>
       </div>
       <div v-if="chainLoading" class="panel-loading">加载传承链中…</div>
       <div v-else-if="chainError" class="error-text">{{ chainError }}</div>
       <div v-else class="chain-display">
-        <div class="chain-section" v-for="node in chainNodes" :key="node.id">
-          <span class="chain-type-badge" :data-type="node.type">{{ node.type === 'craft_category' ? '门类' : node.type === 'artisan' ? '传承人' : node.type === 'apprentice' ? '学徒' : node.type === 'skill_card' ? '技艺' : node.type === 'creation_work' ? '作品' : node.type }}</span>
+        <div class="chain-section" v-for="node in sortedChainNodes" :key="node.key || `${node.type}-${node.id}`" :data-testid="`chain-node-${node.type}-${node.id}`">
+          <span class="chain-type-badge" :data-type="node.type">{{ nodeTypeLabel(node.type) }}</span>
           <span class="chain-label">{{ node.label }}</span>
           <span v-if="node.data && node.data.status" class="chain-status" :data-status="node.data.status">{{ node.data.status }}</span>
+          <span v-if="node.type === 'authentication'" class="chain-cert-ref">
+            证书号 {{ node.data?.登记编号 || '—' }} · 作品号 {{ node.data?.作品ID ?? '—' }}
+          </span>
+          <span v-else-if="node.type === 'creation_work'" class="chain-cert-ref">
+            作品号 {{ node.data?.id ?? '—' }}<template v-if="node.data?.登记编号"> · 登记编号 {{ node.data.登记编号 }}</template>
+          </span>
         </div>
         <div v-if="!chainNodes.length" class="empty-state">暂无传承链数据，请先建立跨模块引用</div>
         <div class="chain-edges" v-if="chainEdges.length">
           <div class="edge-item" v-for="(edge, idx) in chainEdges" :key="idx">
             {{ edge.from }} → {{ edge.to }}: {{ edge.label }}
           </div>
+        </div>
+      </div>
+
+      <!-- 作品索引：同名作品按主键区分，各自列出实际绑定的证书号 -->
+      <div v-if="workIndex.length" class="cert-index" data-testid="work-index">
+        <h4>作品索引</h4>
+        <div class="cert-card" v-for="work in workIndex" :key="work.node" :data-testid="`work-${work.work_id}`">
+          <div class="cert-line">
+            <strong>作品号 {{ work.work_id }}</strong>
+            <span v-if="work.work_no">登记编号 {{ work.work_no }}</span>
+            <span>{{ work.work_name || '—' }}</span>
+            <span>证书：{{ work.certificate_ids.length ? work.certificate_ids.join('、') : '无' }}</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 证书索引：保护专员从这里核对作品号与证书号 -->
+      <div v-if="certificateIndex.length" class="cert-index" data-testid="certificate-index">
+        <h4>证书索引</h4>
+        <div class="cert-card" v-for="cert in certificateIndex" :key="cert.node" :data-testid="`cert-${cert.authentication_id}`">
+          <div class="cert-line">
+            <strong>证书号 {{ cert.certificate_id || '—' }}</strong>
+            <span>作品号 {{ cert.work_id ?? '—' }}</span>
+            <span v-if="cert.work_no">登记编号 {{ cert.work_no }}</span>
+            <span>{{ cert.work_name || '—' }}</span>
+          </div>
+          <div class="cert-paths">
+            <div class="cert-path" v-for="(p, i) in cert.paths" :key="i" :data-origin="p.origin">
+              来源路径（{{ p.origin }}）：{{ p.path.join(' → ') }}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 回执签发与回查 -->
+      <div class="receipt-box" data-testid="receipt-box">
+        <div class="receipt-actions">
+          <label class="receipt-field">
+            <span>佐证工序</span>
+            <input v-model="processStep" data-testid="process-step" placeholder="如：阴刻面层" />
+          </label>
+          <button class="btn accent" data-testid="issue-receipt" type="button" :disabled="issuingReceipt" @click="issueReceipt">
+            {{ issuingReceipt ? '签发中…' : '签发技艺证书追溯回执' }}
+          </button>
+          <label class="receipt-field">
+            <span>回执号回查</span>
+            <input v-model="receiptQuery" data-testid="receipt-query" placeholder="TRC-000001" />
+          </label>
+          <button class="btn" data-testid="lookup-receipt" type="button" @click="lookupReceipt">回查回执</button>
+        </div>
+        <p v-if="receiptError" class="error-text">{{ receiptError }}</p>
+        <div v-if="activeReceipt" class="receipt-result" data-testid="receipt-result">
+          <div class="cert-line">
+            <strong>回执 {{ activeReceipt.receipt_id }}</strong>
+            <span v-if="activeReceipt.process_step">工序：{{ activeReceipt.process_step }}</span>
+            <span v-if="activeReceipt.issued_at">签发：{{ activeReceipt.issued_at }}</span>
+          </div>
+          <table class="receipt-table">
+            <thead><tr><th>证书号</th><th>作品号</th><th>作品登记编号</th><th>作品名称</th><th>当前绑定作品号</th><th>状态</th></tr></thead>
+            <tbody>
+              <tr v-for="cert in receiptCertificates" :key="`${cert.authentication_id}-${cert.work_id}`">
+                <td>{{ cert.certificate_no || cert.certificate_id || '—' }}</td>
+                <td>{{ cert.work_id ?? '—' }}</td>
+                <td>{{ cert.work_no || '—' }}</td>
+                <td>{{ cert.work_name || '—' }}</td>
+                <td>{{ cert.current_work_id ?? '—' }}</td>
+                <td :data-still-bound="String(cert.still_bound)">{{ cert.still_bound === false ? '已改绑（回执仍指向原作品号）' : '与回执一致' }}</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </aside>
@@ -124,11 +247,16 @@
 import { computed, onMounted, ref } from 'vue'
 
 import {
+  bindAuthenticationWork,
   createEntry,
   downloadEntries,
+  issueHeritageReceipt,
   listEntries,
+  loadHeritageChain as fetchHeritageChain,
+  loadHeritageReceipt,
   moduleMeta,
   runAction as applyAction,
+  verifyHeritageReceipt,
 } from '@/api/backend-service'
 import { fetchJson } from '@/api/client'
 import type { EntryRow } from '@/data/types'
@@ -144,6 +272,12 @@ const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
 
+// 认证 → 作品 关联/改绑
+const relationTarget = ref<EntryRow | null>(null)
+const relationWorkId = ref('')
+const relationError = ref('')
+const relating = ref(false)
+
 // 跨模块显示
 const crossRefInfo = ref('')
 const showHeritagePanel = ref(false)
@@ -151,6 +285,39 @@ const chainLoading = ref(false)
 const chainError = ref('')
 const chainNodes = ref<any[]>([])
 const chainEdges = ref<any[]>([])
+const certificateIndex = ref<any[]>([])
+const workIndex = ref<any[]>([])
+const chainOrigins = ref<string[]>([])
+const pairedOriginId = ref('')
+
+// 技艺证书追溯回执
+const processStep = ref('')
+const receiptQuery = ref('')
+const issuingReceipt = ref(false)
+const receiptError = ref('')
+const activeReceipt = ref<any | null>(null)
+const receiptCertificates = ref<any[]>([])
+
+const NODE_TYPE_LABELS: Record<string, string> = {
+  craft_category: '门类',
+  artisan: '传承人',
+  apprentice: '学徒',
+  skill_card: '技艺',
+  creation_work: '作品',
+  authentication: '证书',
+}
+
+function nodeTypeLabel(type: string) {
+  return NODE_TYPE_LABELS[type] || type
+}
+
+// 节点按 门类 → 技艺/传承人 → 学徒 → 作品 → 证书 展示；证书排最后，避免插在作品前面。
+const NODE_ORDER = ['craft_category', 'skill_card', 'artisan', 'apprentice', 'creation_work', 'authentication']
+const sortedChainNodes = computed(() =>
+  [...chainNodes.value].sort(
+    (a, b) => NODE_ORDER.indexOf(a.type) - NODE_ORDER.indexOf(b.type),
+  ),
+)
 
 const showHeritageChainButton = computed(() =>
   ['skill_card', 'artisan'].includes(meta.key)
@@ -190,6 +357,31 @@ function openCreate() {
   showCreate.value = true
 }
 
+function openRelation(row: EntryRow) {
+  relationTarget.value = row
+  relationWorkId.value = String(row['作品ID'] ?? '')
+  relationError.value = ''
+}
+
+async function submitRelation() {
+  if (!relationTarget.value) return
+  relating.value = true
+  relationError.value = ''
+  try {
+    const result = await bindAuthenticationWork(
+      Number(relationTarget.value.id),
+      Number(relationWorkId.value),
+    )
+    if (!result.ok) throw new Error(result.message)
+    relationTarget.value = null
+    await reload()
+  } catch (error) {
+    relationError.value = error instanceof Error ? error.message : '关联失败'
+  } finally {
+    relating.value = false
+  }
+}
+
 async function submitCreate() {
   creating.value = true
   errorMessage.value = ''
@@ -216,26 +408,108 @@ async function runAction(action: string, row: EntryRow) {
   }
 }
 
-async function loadHeritageChain() {
-  showHeritagePanel.value = !showHeritagePanel.value
-  if (!showHeritagePanel.value) return
+// 当前追溯起点：从某一行点“追溯”时绑定该行，否则用列表第一行兜底。
+const traceTarget = ref<{ skill_card_id?: number; artisan_id?: number } | null>(null)
+
+async function loadHeritageChain(row?: EntryRow) {
+  if (row) {
+    traceTarget.value = meta.key === 'skill_card'
+      ? { skill_card_id: Number(row.id) }
+      : { artisan_id: Number(row.id) }
+  } else if (showHeritagePanel.value) {
+    showHeritagePanel.value = false
+    return
+  }
+  showHeritagePanel.value = true
   chainLoading.value = true
   chainError.value = ''
+  receiptError.value = ''
+  activeReceipt.value = null
+  receiptCertificates.value = []
   try {
-    const params = new URLSearchParams()
-    if (meta.key === 'skill_card' && rows.value.length > 0) {
-      params.set('skill_card_id', String((rows.value[0] as any).id || 1))
-    } else if (meta.key === 'artisan' && rows.value.length > 0) {
-      params.set('artisan_id', String((rows.value[0] as any).id || 1))
-    }
-    const data = await fetchJson<any>(`/api/cross/heritage-chain?${params.toString()}`)
+    const data = await fetchHeritageChain(Object.fromEntries(currentOriginParams()))
     const chain = data.chain || data
     chainNodes.value = chain.nodes || []
     chainEdges.value = chain.edges || []
+    certificateIndex.value = chain.certificate_index || []
+    workIndex.value = chain.work_index || []
+    chainOrigins.value = chain.origins || []
   } catch (e: any) {
     chainError.value = e?.message || '传承链加载失败'
   } finally {
     chainLoading.value = false
+  }
+}
+
+// 从技艺图谱入口或传承人档案入口读同一个页面，起点参数随模块切换。
+function currentOriginParams(): URLSearchParams {
+  const params = new URLSearchParams()
+  const target = traceTarget.value
+  if (target?.skill_card_id) {
+    params.set('skill_card_id', String(target.skill_card_id))
+  } else if (target?.artisan_id) {
+    params.set('artisan_id', String(target.artisan_id))
+  } else if (meta.key === 'skill_card' && rows.value.length > 0) {
+    params.set('skill_card_id', String((rows.value[0] as any).id || 1))
+  } else if (meta.key === 'artisan' && rows.value.length > 0) {
+    params.set('artisan_id', String((rows.value[0] as any).id || 1))
+  }
+  // 联合追溯：再带一个另一类起点，同一份证书仍只出现一次，但两条来源路径各自保留。
+  const paired = pairedOriginId.value.trim()
+  if (paired) {
+    if (meta.key === 'skill_card') params.set('artisan_id', paired)
+    else params.set('skill_card_id', paired)
+  }
+  return params
+}
+
+async function issueReceipt() {
+  issuingReceipt.value = true
+  receiptError.value = ''
+  try {
+    const params = Object.fromEntries(currentOriginParams())
+    const data = await issueHeritageReceipt({
+      ...params,
+      process_step: processStep.value,
+      operator: '保护专员',
+    })
+    activeReceipt.value = data.receipt
+    receiptCertificates.value = data.receipt?.certificates || []
+    receiptQuery.value = data.receipt?.receipt_id || ''
+    await refreshReceiptBinding()
+  } catch (e: any) {
+    receiptError.value = e?.message || '回执签发失败'
+  } finally {
+    issuingReceipt.value = false
+  }
+}
+
+async function lookupReceipt() {
+  receiptError.value = ''
+  if (!receiptQuery.value.trim()) {
+    receiptError.value = '请输入回执号'
+    return
+  }
+  try {
+    const data = await loadHeritageReceipt(receiptQuery.value.trim())
+    activeReceipt.value = data.receipt
+    receiptCertificates.value = data.receipt?.certificates || []
+    await refreshReceiptBinding()
+  } catch (e: any) {
+    activeReceipt.value = null
+    receiptCertificates.value = []
+    receiptError.value = e?.message || '回执回查失败'
+  }
+}
+
+// 回执本身冻结作品号；这里只用 verify 接口补上“当前证书绑定到哪件作品”的对照信息。
+async function refreshReceiptBinding() {
+  if (!activeReceipt.value?.receipt_id) return
+  try {
+    const data = await verifyHeritageReceipt(activeReceipt.value.receipt_id)
+    receiptCertificates.value = data.certificates || receiptCertificates.value
+  } catch {
+    // 对照信息读取失败不影响展示回执原件
   }
 }
 

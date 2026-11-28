@@ -94,3 +94,21 @@ body { margin: 0; background: #f6f8fb; color: #1f2937; }
 .btn.accent { background: #7c3aed; border-color: #7c3aed; color: #fff; }
 .status-legend { display: flex; gap: 16px; margin: 0 0 8px; font-size: 12px; color: var(--muted); }
 .legend-item { display: inline-block; }
+/* 证书索引与回执 */
+.chain-cert-ref { font-size: 11px; color: var(--muted); font-family: monospace; }
+.cert-index { margin-top: 12px; background: #fff; border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; }
+.cert-index h4 { margin: 0 0 8px; font-size: 13px; color: var(--brand); }
+.cert-card { border-top: 1px dashed var(--border); padding: 8px 0; }
+.cert-card:first-of-type { border-top: none; }
+.cert-line { display: flex; gap: 16px; font-size: 13px; align-items: baseline; flex-wrap: wrap; }
+.cert-line strong { color: #9d174d; }
+.cert-paths { margin-top: 4px; }
+.cert-path { font-size: 12px; color: var(--muted); font-family: monospace; padding: 1px 0; }
+.receipt-box { margin-top: 12px; background: #fff; border: 1px solid var(--brand); border-radius: 6px; padding: 10px 12px; }
+.receipt-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+.receipt-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.receipt-field input { border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-size: 13px; }
+.receipt-result { margin-top: 10px; }
+.receipt-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 12px; }
+.receipt-table th, .receipt-table td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; }
+.receipt-table td[data-still-bound="false"] { color: #b45309; font-weight: 600; }
